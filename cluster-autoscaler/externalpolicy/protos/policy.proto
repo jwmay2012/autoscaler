@@ -120,6 +120,10 @@ message ReplacementRequest {
 message ExpansionBudget {
   repeated string node_group_ids = 1;
   int32 maximum_additional_nodes = 2;
+  // Required replacement nodes beyond currently Ready capacity in this budget.
+  // Eligible incoming nodes count once; existing spare room does not erase this
+  // minimum. Native limits and the maximum above still apply.
+  int32 minimum_additional_nodes = 3;
 }
 
 message ReplacementResponse {
@@ -131,6 +135,9 @@ message ReplacementResponse {
   int32 uncovered_pods = 6;
   int64 latest_drain_start_unix_millis = 7;
   repeated string reasons = 8;
+  // Confirms this server honored per-budget replacement minimums. Older
+  // servers omit the field, allowing callers to fail closed.
+  bool minimums_applied = 9;
 }
 
 message RelocationRequest {

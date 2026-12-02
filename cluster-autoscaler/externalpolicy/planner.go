@@ -402,12 +402,13 @@ func (p *Planner) PlanReplacement(ctx context.Context, request *api.ReplacementR
 	if len(request.AllowedNodeGroupIds) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "explicit permitted node groups are required")
 	}
-	budgetFor, budgetLeft := map[string]int{}, map[int]int{}
+	budgetFor, budgetLeft, budgetMinimum := map[string]int{}, map[int]int{}, map[int]int{}
 	for i, budget := range request.Budgets {
-		if budget == nil || budget.MaximumAdditionalNodes < 0 {
+		if budget == nil || budget.MaximumAdditionalNodes < 0 || budget.MinimumAdditionalNodes < 0 || budget.MinimumAdditionalNodes > 1000 {
 			return nil, status.Error(codes.InvalidArgument, "invalid shared expansion budget")
 		}
 		budgetLeft[i] = int(budget.MaximumAdditionalNodes)
+		budgetMinimum[i] = int(budget.MinimumAdditionalNodes)
 		for _, id := range budget.NodeGroupIds {
 			if _, duplicate := budgetFor[id]; duplicate || !slices.Contains(request.AllowedNodeGroupIds, id) {
 				return nil, status.Error(codes.InvalidArgument, "shared budgets must partition the permitted node groups")
@@ -435,7 +436,7 @@ func (p *Planner) PlanReplacement(ctx context.Context, request *api.ReplacementR
 	if view.limitsError != "" {
 		return nil, status.Error(codes.Unavailable, "native cluster resource limits unavailable: "+view.limitsError)
 	}
-	response := &api.ReplacementResponse{SnapshotId: state.id, ObservedAtUnixMillis: time.Now().UnixMilli(), Sources: state.sources}
+	response := &api.ReplacementResponse{SnapshotId: state.id, ObservedAtUnixMillis: time.Now().UnixMilli(), Sources: state.sources, MinimumsApplied: true}
 	if !request.PlannedMaintenance {
 		response.LatestDrainStartUnixMillis = time.UnixMilli(request.DeadlineUnixMillis).Add(-state.grace - 5*time.Second).UnixMilli()
 	} else if reasons, _, _, err := p.maintenanceRestrictions(ctx, state); err != nil {
@@ -473,6 +474,9 @@ func (p *Planner) PlanReplacement(ctx context.Context, request *api.ReplacementR
 		}
 		if original.safe && (!request.PlannedMaintenance || slices.Contains(request.AllowedNodeGroupIds, id)) {
 			destinationCount += max(0, incoming)
+			if budget, exists := budgetFor[id]; exists {
+				budgetMinimum[budget] = max(0, budgetMinimum[budget]-max(0, incoming))
+			}
 			if err := addVirtualNodes(state.snapshot, &copy, max(0, incoming), "incoming"); err != nil {
 				return nil, status.Error(codes.Unavailable, err.Error())
 			}
@@ -490,8 +494,15 @@ func (p *Planner) PlanReplacement(ctx context.Context, request *api.ReplacementR
 		left = min(left, max(0, p.options.MaxNodesTotal-committed))
 	}
 	minimum := int(request.MinimumDestinationNodes)
-	previous := len(remaining) + max(0, minimum-destinationCount) + 1
-	for len(remaining) > 0 || destinationCount < minimum {
+	minimumLeft := func() int {
+		count := 0
+		for _, missing := range budgetMinimum {
+			count += missing
+		}
+		return count
+	}
+	previous := len(remaining) + max(0, minimum-destinationCount) + minimumLeft() + 1
+	for len(remaining) > 0 || destinationCount < minimum || minimumLeft() > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
@@ -499,7 +510,7 @@ func (p *Planner) PlanReplacement(ctx context.Context, request *api.ReplacementR
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, err.Error())
 		}
-		progress := len(remaining) + max(0, minimum-destinationCount)
+		progress := len(remaining) + max(0, minimum-destinationCount) + minimumLeft()
 		if progress == 0 || left == 0 {
 			break
 		}
@@ -536,8 +547,15 @@ func (p *Planner) PlanReplacement(ctx context.Context, request *api.ReplacementR
 			if limit <= 0 || (group.options.ZeroOrMaxNodeScaling && limit < group.maximum-group.target) {
 				continue
 			}
-			if len(remaining) == 0 && destinationCount < minimum {
-				count := min(limit, minimum-destinationCount)
+			needed := max(0, minimum-destinationCount)
+			if budget, exists := budgetFor[id]; exists {
+				needed = max(needed, budgetMinimum[budget])
+			}
+			if len(remaining) == 0 {
+				if needed == 0 {
+					continue
+				}
+				count := min(limit, needed)
 				if group.options.ZeroOrMaxNodeScaling {
 					count = group.maximum - group.target
 				}
@@ -602,11 +620,12 @@ func (p *Planner) PlanReplacement(ctx context.Context, request *api.ReplacementR
 		destinationCount += selected.NodeCount
 		if budget, exists := budgetFor[group.id]; exists {
 			budgetLeft[budget] -= selected.NodeCount
+			budgetMinimum[budget] = max(0, budgetMinimum[budget]-selected.NodeCount)
 		}
 		chargeResources(resources, group.delta, selected.NodeCount)
 		left -= selected.NodeCount
 	}
-	response.Covered, response.UncoveredPods = len(remaining) == 0 && destinationCount >= minimum, int32(len(remaining))
+	response.Covered, response.UncoveredPods = len(remaining) == 0 && destinationCount >= minimum && minimumLeft() == 0, int32(len(remaining))
 	if !response.Covered && left == 0 {
 		response.Reasons = append(response.Reasons, "additional-node allowance or native cluster node limit reached")
 	}

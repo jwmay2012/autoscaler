@@ -35,6 +35,13 @@ caller must atomically commit the selected target and effective bounds, and
 charge the complete request to its shared envelope. Cluster node/resource
 limits and provider backoff are never overridden.
 
+An expansion budget may also require `minimum_additional_nodes` beyond current
+Ready capacity. Eligible incoming nodes satisfy that minimum once; a feasible
+repacking of existing spare room does not erase it. This lets a caller replace
+impending node losses promptly while retaining native offering selection,
+limits and backoff. `minimums_applied` confirms support in the response; callers
+must not assume an older server honored a field it does not recognize.
+
 Relocation explanations distinguish disruption restrictions from scheduling
 feasibility. Ignoring PDBs for a diagnostic simulation never authorizes an
 eviction. Drain plans identify Pods and their original UIDs; actual eviction
